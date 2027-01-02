@@ -177,8 +177,12 @@
         <option value="orange" data-cua-id="cbo-item-orange">orange</option>
       </select>
       <span class="mirror" id="lbl-combo-value" data-cua-id="lbl-combo-value">color=green</span>
+    </div>
+    <ul style="margin:0"><li id="item-under-list" tabindex="0">Item under the list</li></ul>
+    <div class="row">
       <input type="date" id="date-input" data-cua-id="date-input" aria-label="date-input" />
     </div>
+    <div class="mirror" id="lbl-combo-events" data-cua-id="lbl-combo-events">input=0 change=0 under=none</div>
   </fieldset>
 
   <fieldset>
@@ -310,6 +314,21 @@
 
   $('cbo-color').addEventListener('change', e => {
     $('lbl-combo-value').textContent = `color=${e.target.value}`;
+  });
+  const comboEvents = { input: 0, change: 0, under: 'none' };
+  const showComboEvents = () => {
+    $('lbl-combo-events').textContent =
+      Object.entries(comboEvents).map(([name, seen]) => `${name}=${seen}`).join(' ');
+  };
+  for (const name of ['input', 'change']) {
+    $('cbo-color').addEventListener(name, () => {
+      comboEvents[name]++;
+      showComboEvents();
+    });
+  }
+  $('item-under-list').addEventListener('click', () => {
+    comboEvents.under = 'item';
+    showComboEvents();
   });
 
   $('lnk-anchor').addEventListener('click', () => {

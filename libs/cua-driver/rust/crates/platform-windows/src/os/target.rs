@@ -136,7 +136,7 @@ impl Target {
         }
     }
 
-    fn disabled(&self) -> Refusal {
+    pub(super) fn disabled(&self) -> Refusal {
         self.refusal(
             RefusalCode::ElementDisabled,
             "the element or its window is disabled",

@@ -20,7 +20,7 @@ use crate::uia::{
         action_needs_uia, click_control, click_pattern_order, click_uses_patterns,
         explicit_action_pattern, multi_invoke, ClickPattern, PatternAction,
     },
-    snapshot::SnapshotKind,
+    snapshot::{Dropdown, SnapshotKind},
     windows_enum::{self, PointInvokeOutcome},
 };
 use cua_driver_core::os::{Button, Sent, WindowTarget};
@@ -398,8 +398,16 @@ impl Aim {
         };
         let target = self.target.clone();
         let element = target.element().expect("a pixel has no pattern").clone();
-        let (name, transport, outcome) =
-            blocking(move || pattern.run(element, target.hwnd)).await?;
+        let ran = blocking(move || pattern.run(element, target.hwnd)).await?;
+        self.pattern_ended(ran, action, mode)
+    }
+
+    fn pattern_ended(
+        &self,
+        (name, transport, outcome): (&'static str, ActionTransport, PatternAction),
+        action: &Click,
+        mode: impl Into<ActualDelivery>,
+    ) -> Result<Attempt, Refusal> {
         let running = match outcome {
             PatternAction::Done => None,
             PatternAction::HandlerRunning => Some(notes::STILL_RUNNING),
@@ -452,6 +460,9 @@ impl Aim {
             return done.map(Attempt::Done);
         }
         if crate::input::is_chromium_target_window(self.target.hwnd) {
+            if let done @ Attempt::Done(_) = self.choose_option(action).await? {
+                return Ok(done);
+            }
             return self.select_tab(action).await;
         }
         if !click_uses_patterns(&action.action, &action.button, action.count, plain(action)) {
@@ -463,6 +474,48 @@ impl Aim {
         let (done, failed) = blocking(move || run_patterns(&target, at, dialog)).await?;
         self.failed = failed;
         done
+    }
+
+    /// A `<select>` list is a window of its own, so a click posted to the
+    /// browser would land on the page below it.
+    async fn choose_option(&self, action: &Click) -> Result<Attempt, Refusal> {
+        let Some(option) = self.target.element().filter(|_| plain(action)) else {
+            return Ok(Attempt::Fallback);
+        };
+        let Some(dropdown) = option.dropdown.as_deref().cloned() else {
+            return Ok(Attempt::Fallback);
+        };
+        let (pid, hwnd) = (self.target.pid, self.target.hwnd);
+        let (option, held) = (option.clone(), option.clone());
+        let read = spawn_blocking(move || windows_enum::dropdown_state_bounded(pid, &held));
+        match read.await.unwrap_or(Err(())) {
+            Ok(Some(Dropdown::Open)) => {}
+            Ok(Some(Dropdown::DrawnOnPage)) => return Ok(Attempt::Fallback),
+            Ok(Some(Dropdown::Disabled)) => return Err(self.target.disabled()),
+            Ok(Some(Dropdown::Closed)) => {
+                let detail =
+                    "the option's list is closed: open it first, or pass action \"select\"";
+                return Err(self.target.refusal(RefusalCode::ElementNotVisible, detail));
+            }
+            Ok(None) => {
+                let detail = "the option is gone, renamed or in another dropdown";
+                return Err(self.target.refusal(RefusalCode::StaleElementToken, detail));
+            }
+            Err(()) => return Err(self.target.silent("name its combo box")),
+        }
+        let select = move || ClickPattern::SelectionItem.run(option, hwnd);
+        let selected = blocking(select).await?;
+        let returned = matches!(selected.2, PatternAction::Done);
+        let chosen = self.pattern_ended(selected, action, ActualDelivery::Background)?;
+        // A selection still running must not race the collapse, and once one is
+        // made, nothing may fail the click.
+        if returned {
+            let collapse = move || ClickPattern::Collapse.run(dropdown, hwnd);
+            if !matches!(blocking(collapse).await, Ok((_, _, PatternAction::Done))) {
+                tracing::debug!(target: "click", "the list did not close after the choice");
+            }
+        }
+        Ok(chosen)
     }
 
     /// Direct Chromium UIA Invoke can return S_OK without firing a DOM event

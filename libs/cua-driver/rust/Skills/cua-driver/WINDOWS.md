@@ -684,6 +684,16 @@ Properties:
   subtree regardless of what's covering it on screen. PostMessage
   goes directly to the message queue.
 
+In Edge, Chrome and Electron, the open list of an HTML `<select>` is a separate
+window that the window screenshot normally leaves out. A background pixel click
+there goes to the page below. To choose an option in the background, open the
+list and click the option's `element_token`. This is a UIA selection, not a mouse
+click: a page usually gets `input` and `change` if the choice changes, but should
+not be expected to see mouse events. The driver then asks for the list to close,
+unless the selection is still running. Read the window again to verify. An option
+of a closed list is refused; `action:"select"` asks for it without opening the
+list.
+
 Use this when the agent doesn't have a UIA snapshot in scope (zero-
 shot from a screenshot), or when the element it wants doesn't appear
 in the UIA tree (custom-drawn elements, canvas content, browser

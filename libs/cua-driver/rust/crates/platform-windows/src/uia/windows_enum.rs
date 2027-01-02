@@ -1086,6 +1086,16 @@ pub(crate) fn enabled_center_bounded(
     .map(Option::unwrap_or_default)
 }
 
+pub(crate) fn dropdown_state_bounded(
+    pid: u32,
+    option: &RetainedElement,
+) -> Result<Option<super::snapshot::Dropdown>, ()> {
+    let stage = "dropdown read";
+    read_element_bounded(pid, option, stage, ELEMENT_READ_TIMEOUT, |option| {
+        option.dropdown_state()
+    })
+}
+
 fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
     let (x, y) = control_center(unsafe { element.CurrentBoundingRectangle() }.ok()?)?;
     crate::input::point_in_window_bounds(hwnd, x, y).then_some((x, y))

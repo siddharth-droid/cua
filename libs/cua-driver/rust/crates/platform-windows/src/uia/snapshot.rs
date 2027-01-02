@@ -4,7 +4,10 @@
 use super::UiaNode;
 use cua_driver_core::observations::{Observations, SnapshotPayload};
 use windows::core::Interface;
-use windows::Win32::UI::Accessibility::{IAccessible, IUIAutomationElement};
+use windows::Win32::UI::Accessibility::{
+    ExpandCollapseState_Expanded, IAccessible, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, UIA_ExpandCollapsePatternId,
+};
 
 pub type Snapshots = Observations<UiaSnapshot>;
 
@@ -16,6 +19,8 @@ pub struct RetainedElement {
     pub rect: Option<(i32, i32, i32, i32)>,
     pub msaa_role: Option<i32>,
     pub in_web_content: bool,
+    /// See [`UiaNode::dropdown`].
+    pub dropdown: Option<Box<Self>>,
     pub read_while_minimized: bool,
 }
 
@@ -157,6 +162,64 @@ impl RetainedElement {
         });
         read.ok().flatten()
     }
+
+    /// The state of this option's [`Self::dropdown`]. `None` when the option is
+    /// gone, has another name or is in another dropdown.
+    pub(super) fn dropdown_state(&self) -> Option<Dropdown> {
+        let held = self.dropdown.as_ref()?;
+        if !self.is_uia() || self.ptr == 0 || held.ptr == 0 {
+            return None;
+        }
+        // SAFETY: these retained references own the interfaces for the call.
+        let (option, combo) = unsafe {
+            (
+                std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(self.ptr as *mut _)),
+                std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(held.ptr as *mut _)),
+            )
+        };
+        if unsafe { option.CurrentAriaRole() }.ok()? == "option" {
+            return Some(Dropdown::DrawnOnPage);
+        }
+        if unsafe { option.CurrentName() }.ok()? != unsafe { option.CachedName() }.ok()? {
+            return None;
+        }
+        let read = super::nav::with_client(|client| unsafe {
+            let automation = &client.automation;
+            let walker = automation.ControlViewWalker().ok()?;
+            let is_held = |element: &IUIAutomationElement| {
+                automation
+                    .CompareElements(element, &*combo)
+                    .is_ok_and(|same| same.as_bool())
+            };
+            let parent = walker.GetParentElement(&*option).ok()?;
+            // An `<optgroup>` can be in between.
+            if !is_held(&parent) && !is_held(&walker.GetParentElement(&parent).ok()?) {
+                return None;
+            }
+            if !combo.CurrentIsEnabled().ok()?.as_bool() {
+                return Some(Dropdown::Disabled);
+            }
+            let pattern: IUIAutomationExpandCollapsePattern = combo
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .ok()?;
+            let open = pattern.CurrentExpandCollapseState().ok()? == ExpandCollapseState_Expanded;
+            Some(if open {
+                Dropdown::Open
+            } else {
+                Dropdown::Closed
+            })
+        });
+        read.ok().flatten()
+    }
+}
+
+pub(crate) enum Dropdown {
+    /// An ARIA combo box. A `<select>` shows its list in a window of its own.
+    DrawnOnPage,
+    Disabled,
+    /// Chromium keeps the options of a closed list, but may not update them.
+    Closed,
+    Open,
 }
 
 /// The element's own HWND or that of its nearest raw-view ancestor with one.
@@ -210,6 +273,7 @@ impl Clone for RetainedElement {
             rect: self.rect,
             msaa_role: self.msaa_role,
             in_web_content: self.in_web_content,
+            dropdown: self.dropdown.clone(),
             read_while_minimized: self.read_while_minimized,
         }
     }
@@ -243,7 +307,7 @@ impl UiaSnapshot {
     /// snapshot's elements; the rest (content-only rows) are released here.
     /// Each `element_ptr` is zeroed, so the nodes no longer own anything.
     pub fn from_nodes(nodes: &mut [UiaNode], kind: SnapshotKind) -> Self {
-        let mut elements = Vec::new();
+        let mut elements: Vec<RetainedElement> = Vec::new();
         for node in nodes.iter_mut() {
             let ptr = std::mem::take(&mut node.element_ptr);
             let element = RetainedElement {
@@ -253,6 +317,10 @@ impl UiaSnapshot {
                 rect: node.rect,
                 msaa_role: node.msaa_role,
                 in_web_content: node.in_web_content,
+                dropdown: node
+                    .dropdown
+                    .and_then(|combo| elements.get(combo).cloned())
+                    .map(Box::new),
                 read_while_minimized: false,
             };
             if node.element_index.is_some() {

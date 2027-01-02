@@ -25,11 +25,13 @@ use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{
     ax, harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver, ToolResponse,
 };
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetWindowPlacement, ShowWindow,
-    WindowFromPoint, GA_ROOT, SW_MINIMIZE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetWindowPlacement, ShowWindow, WindowFromPoint, GA_ROOT, SW_MINIMIZE, SW_SHOWNOACTIVATE,
+    WINDOWPLACEMENT,
 };
 
 // ── workspace paths ──────────────────────────────────────────────────────────
@@ -600,6 +602,141 @@ fn harness_electron_click_follows_moved_button() {
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),
     );
+}
+
+fn token_in(state: &ToolResponse, role: &str, label: &str) -> Option<String> {
+    let rows = state.structured()["elements"].as_array()?;
+    let row = rows
+        .iter()
+        .find(|row| row["role"] == role && row["label"] == label)?;
+    row["element_token"].as_str().map(str::to_owned)
+}
+
+fn click_token(driver: &mut McpDriver, (pid, wid): (i64, u64), token: &str) -> ToolResponse {
+    driver.call(
+        "click",
+        serde_json::json!({
+            "pid": pid, "window_id": wid, "element_token": token,
+            "delivery_mode": "background"
+        }),
+    )
+}
+
+fn select_list_is_open(pid: i64, page: u64) -> bool {
+    let mut after = None;
+    while let Ok(window) = unsafe { FindWindowExW(None, after, w!("Chrome_WidgetWin_1"), None) } {
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+        if i64::from(owner) == pid
+            && window.0 as u64 != page
+            && unsafe { IsWindowVisible(window) }.as_bool()
+        {
+            return true;
+        }
+        after = Some(window);
+    }
+    false
+}
+
+/// Open the fixture's `<select>` in the background, then run `f` with a snapshot
+/// that has its options. The list closes when its page loses the foreground, and
+/// a fully covered page does not open it.
+fn run_select_case(
+    name: &str,
+    f: impl Fn((i64, u64), &mut McpDriver, &FixtureJournal, &ToolResponse),
+) {
+    run_web_case_with_preparation(
+        native_background_case("electron", name, Targeting::Ax, DriverRoute::Composite),
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, _| {
+            page_snapshot(driver, pid, wid);
+        },
+        |pid, wid, driver, journal| {
+            with_page_uncovered(wid, || {
+                let state = page_snapshot(driver, pid, wid);
+                let index =
+                    ax::element_index_by_id(state.tree_text(), "cbo-color").expect("the select");
+                let token = state.element_token(index).to_owned();
+                let open = click_token(driver, (pid, wid), &token);
+                assert!(!open.is_error(), "{}", open.text());
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let state = loop {
+                    let state = driver.call(
+                        "get_window_state",
+                        serde_json::json!({
+                            "pid": pid, "window_id": wid, "tree_format": "elements"
+                        }),
+                    );
+                    if select_list_is_open(pid, wid)
+                        && token_in(&state, "ListItem", "blue").is_some()
+                    {
+                        break state;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "no open list: {}",
+                        state.tree_text()
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                };
+                f((pid, wid), driver, journal, &state);
+            });
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_electron_background_click_chooses_a_select_option() {
+    run_select_case("click_select_option", |target, driver, journal, state| {
+        let blue = token_in(state, "ListItem", "blue").unwrap();
+        let increment = token_in(state, "Button", "Increment").unwrap();
+        let click = click_token(driver, target, &blue);
+        assert!(!click.is_error(), "{}", click.text());
+        wait_for_journal_text(journal, "lbl-combo-value", "color=blue");
+        let chosen = "input=1 change=1 under=none";
+        wait_for_journal_text(journal, "lbl-combo-events", chosen);
+        assert_eq!(journal.snapshot()["cbo-color"]["value"], "blue");
+        assert!(
+            !select_list_is_open(target.0, target.1),
+            "the list is still open"
+        );
+
+        let click = click_token(driver, target, &increment);
+        assert!(!click.is_error(), "{}", click.text());
+        wait_for_journal_text(journal, "lbl-counter", "counter=1");
+        assert_eq!(journal.text("lbl-combo-events").as_deref(), Some(chosen));
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_electron_background_click_leaves_a_closed_select_list_alone() {
+    let name = "click_below_select_list";
+    run_select_case(name, |target, driver, journal, state| {
+        let item = token_in(state, "ListItem", "Item under the list").unwrap();
+        let click = click_token(driver, target, &item);
+        assert!(!click.is_error(), "{}", click.text());
+        let below = "input=0 change=0 under=item";
+        wait_for_journal_text(journal, "lbl-combo-events", below);
+        assert!(
+            !select_list_is_open(target.0, target.1),
+            "the list is still open"
+        );
+
+        let blue = token_in(state, "ListItem", "blue").unwrap();
+        let click = click_token(driver, target, &blue);
+        assert_eq!(click.structured()["code"], "element_not_visible");
+        let increment = token_in(state, "Button", "Increment").unwrap();
+        let click = click_token(driver, target, &increment);
+        assert!(!click.is_error(), "{}", click.text());
+        wait_for_journal_text(journal, "lbl-counter", "counter=1");
+        assert_eq!(journal.text("lbl-combo-events").as_deref(), Some(below));
+        assert_eq!(journal.snapshot()["cbo-color"]["value"], "green");
+    });
 }
 
 fn right_click_foreground(driver: &mut McpDriver, mut target: serde_json::Value) {

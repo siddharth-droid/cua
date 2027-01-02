@@ -109,7 +109,8 @@ pub(crate) enum ClickPattern {
     Toggle,
     SelectionItem,
     ExpandCollapse,
-    /// Only an explicit `action:"collapse"` runs this.
+    /// An explicit `action:"collapse"` runs this, and choosing a `<select>` option
+    /// to close its list.
     Collapse,
 }
 

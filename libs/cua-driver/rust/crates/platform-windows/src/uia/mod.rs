@@ -115,6 +115,8 @@ pub struct UiaNode {
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
     pub in_web_content: bool,
+    /// Index of the combo box that this selectable web list item is an option of.
+    pub dropdown: Option<usize>,
 }
 
 impl UiaNode {
@@ -546,6 +548,7 @@ struct Place {
     logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
+    dropdown: Option<usize>,
     /// Fetched together with its descendants (see [`nav::Client::visit_children`]).
     loaded: bool,
 }
@@ -561,6 +564,7 @@ impl Walker<'_> {
             logical_depth: 0,
             parent_index: None,
             in_web_content: false,
+            dropdown: None,
             loaded: false,
         };
         self.walk(element, root, state);
@@ -617,13 +621,7 @@ impl Walker<'_> {
         if !state.enter(place.depth, place.logical_depth) {
             return false;
         }
-        let emitted = emit_cached_node(
-            element,
-            place.depth,
-            place.parent_index,
-            place.in_web_content,
-            state,
-        );
+        let emitted = emit_cached_node(element, &place, state);
         if !state.can_fetch() {
             return false;
         }
@@ -638,6 +636,7 @@ impl Walker<'_> {
                     logical_depth,
                     parent_index: emitted.parent,
                     in_web_content,
+                    dropdown: emitted.dropdown,
                     loaded,
                 };
                 self.walk(child, child_place, state)
@@ -667,6 +666,7 @@ const NODE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
 /// What [`emit_cached_node`] tells the walker about one element.
 struct Emitted {
     document: bool,
+    dropdown: Option<usize>,
     /// The parent index its descendants inherit.
     parent: Option<usize>,
     /// See [`is_anonymous_wrapper`].
@@ -676,11 +676,16 @@ struct Emitted {
 /// Project one cached element into `nodes`/`lines`.
 fn emit_cached_node(
     element: &IUIAutomationElement,
-    depth: usize,
-    parent_index: Option<usize>,
-    in_web_content: bool,
+    place: &Place,
     state: &mut WalkState<'_>,
 ) -> Emitted {
+    let &Place {
+        depth,
+        parent_index,
+        in_web_content,
+        dropdown,
+        ..
+    } = place;
     let raw_control_type = read_cached_control_type(element);
     let projected_hwnd = (!in_web_content
         && matches!(raw_control_type.as_str(), "Pane" | "Unknown"))
@@ -750,9 +755,11 @@ fn emit_cached_node(
             .unwrap_or(false);
 
     let document = control_type.eq_ignore_ascii_case("Document");
+    let element_index = is_actionable.then_some(state.indexed);
+    let children_dropdown = children_dropdown(&control_type, element_index, dropdown);
+    let option = in_web_content && control_type == "ListItem" && selected.is_some();
     let mut emitted_parent: Option<usize> = parent_index;
     if is_actionable || has_content {
-        let element_index = is_actionable.then_some(state.indexed);
         emitted_parent = element_index.or(parent_index);
         let (center_x, center_y, rect) = if is_actionable {
             read_cached_bounding_rect_full(element)
@@ -777,6 +784,7 @@ fn emit_cached_node(
             depth,
             parent_element_index: parent_index,
             in_web_content,
+            dropdown: dropdown.filter(|_| option),
             ..Default::default()
         };
         let line = Some(node.row().text(PLATFORM));
@@ -784,9 +792,39 @@ fn emit_cached_node(
     }
     Emitted {
         document,
+        dropdown: children_dropdown,
         parent: emitted_parent,
         anonymous_wrapper,
     }
+}
+
+fn children_dropdown(
+    control_type: &str,
+    own: Option<usize>,
+    inherited: Option<usize>,
+) -> Option<usize> {
+    match control_type {
+        "ComboBox" => own,
+        "Group" => inherited,
+        _ => None,
+    }
+}
+
+#[test]
+fn only_a_combo_box_and_its_groups_hold_dropdown_options() {
+    let below = |path: &[&str]| {
+        path.iter()
+            .enumerate()
+            .fold(None, |inherited, (own, role)| {
+                children_dropdown(role, Some(own), inherited)
+            })
+    };
+    assert_eq!(below(&["Document", "ComboBox"]), Some(1));
+    assert_eq!(below(&["Document", "ComboBox", "Group"]), Some(1));
+    assert_eq!(below(&["Document", "List"]), None);
+    assert_eq!(below(&["Document", "Group"]), None);
+    assert_eq!(below(&["Document", "ComboBox", "List"]), None);
+    assert_eq!(below(&["Document", "ComboBox", "List", "Group"]), None);
 }
 
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
